@@ -841,8 +841,30 @@ struct ReduceOp {
     const index_t stride = config.step_input;
 
     using arg_vec_t = at::detail::Array<arg_t, output_vec_size>;
-    using load_t =
-        at::native::memory::aligned_vector<scalar_t, output_vec_size>;
+    constexpr bool use_bf16_vec = output_vec_size == 4 &&
+        std::is_same_v<scalar_t, at::BFloat16> &&
+        std::is_same_v<arg_t, float> &&
+        std::is_same_v<typename traits::template arg<1>::type, float>;
+    using load_t = std::conditional_t<
+        use_bf16_vec,
+        sycl::vec<sycl::ext::oneapi::bfloat16, 4>,
+        at::native::memory::aligned_vector<scalar_t, output_vec_size>>;
+    auto load_values = [&](index_t row) -> load_t {
+      const auto offset = calc(row);
+      if constexpr (use_bf16_vec) {
+        return c10::load<load_t>(data_ + offset);
+      } else {
+        return memory::load_vector<output_vec_size>(
+            data_, offset / output_vec_size);
+      }
+    };
+    auto widen_values = [](const load_t& values) -> decltype(auto) {
+      if constexpr (use_bf16_vec) {
+        return values.template convert<float>();
+      } else {
+        return (values);
+      }
+    };
 
     constexpr int num_accumulators = use_single_accumulator ? 1 : vt0;
     arg_vec_t value_list[num_accumulators];
@@ -860,15 +882,15 @@ struct ReduceOp {
     while (idx + (vt0 - 1) * stride < end) {
 #pragma unroll(vt0)
       for (index_t i = 0; i < vt0; ++i) {
-        const auto offset = calc(idx + i * stride) / output_vec_size;
-        values[i] = memory::load_vector<output_vec_size>(data_, offset);
+        values[i] = load_values(idx + i * stride);
       }
 #pragma unroll(vt0)
       for (index_t i = 0; i < vt0; ++i) {
+        const auto& row = widen_values(values[i]);
 #pragma unroll(output_vec_size)
         for (index_t j = 0; j < output_vec_size; ++j) {
           auto& acc = value_list[use_single_accumulator ? 0 : i][j];
-          acc = ops.reduce(acc, values[i][j], idx + i * stride);
+          acc = ops.reduce(acc, row[j], idx + i * stride);
         }
       }
       idx += stride * vt0;
@@ -881,8 +903,7 @@ struct ReduceOp {
       if (idx >= end) {
         break;
       }
-      const auto offset = calc(idx) / output_vec_size;
-      values[i] = memory::load_vector<output_vec_size>(data_, offset);
+      values[i] = load_values(idx);
       idx += stride;
     }
     idx = idx_;
@@ -891,10 +912,11 @@ struct ReduceOp {
       if (idx >= end) {
         break;
       }
+      const auto& row = widen_values(values[i]);
 #pragma unroll(output_vec_size)
       for (index_t j = 0; j < output_vec_size; ++j) {
         auto& acc = value_list[use_single_accumulator ? 0 : i][j];
-        acc = ops.reduce(acc, values[i][j], idx);
+        acc = ops.reduce(acc, row[j], idx);
       }
       idx += stride;
     }
